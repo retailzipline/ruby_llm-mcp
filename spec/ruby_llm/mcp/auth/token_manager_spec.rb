@@ -373,6 +373,132 @@ RSpec.describe RubyLLM::MCP::Auth::TokenManager do
       expect(result.refresh_token).to eq("refresh_token_123")
     end
 
+    it "uses the resource indicator for a generic OAuth provider" do
+      manager.refresh_token(server_metadata, client_info, token, server_url)
+
+      expect(http_client).to have_received(:post) do |_url, options|
+        expect(options[:form][:resource]).to eq("https://mcp.example.com/api")
+        expect(options[:form]).not_to have_key(:scope)
+      end
+    end
+
+    context "with Microsoft Entra v2 authorization metadata" do
+      let(:server_metadata) do
+        RubyLLM::MCP::Auth::ServerMetadata.new(
+          issuer: "https://login.example.test/example-tenant/v2.0",
+          authorization_endpoint: "https://login.example.test/example-tenant/oauth2/v2.0/authorize",
+          token_endpoint: "https://login.example.test/example-tenant/oauth2/v2.0/token"
+        )
+      end
+
+      let(:token) do
+        RubyLLM::MCP::Auth::Token.new(
+          access_token: "old_token",
+          refresh_token: "refresh_token_123",
+          scope: "api://example-app/access_as_user offline_access"
+        )
+      end
+
+      it "uses the granted scope instead of a resource indicator" do
+        manager.refresh_token(server_metadata, client_info, token, server_url)
+
+        expect(http_client).to have_received(:post) do |_url, options|
+          expect(options[:form][:scope]).to eq("api://example-app/access_as_user offline_access")
+          expect(options[:form]).not_to have_key(:resource)
+        end
+      end
+
+      it "retains the granted scope across consecutive refreshes when responses omit scope" do
+        forms = []
+        response = instance_double(HTTPX::Response, status: 200, body: refresh_response.to_json)
+        allow(http_client).to receive(:post) do |_url, options|
+          forms << options[:form]
+          response
+        end
+
+        first_refresh = manager.refresh_token(server_metadata, client_info, token, server_url)
+        second_refresh = manager.refresh_token(server_metadata, client_info, first_refresh, server_url)
+
+        expected_form = {
+          grant_type: "refresh_token",
+          refresh_token: "refresh_token_123",
+          client_id: "test_client_id",
+          scope: "api://example-app/access_as_user offline_access"
+        }
+        expect(forms).to eq([expected_form, expected_form])
+        expect(second_refresh.scope).to eq("api://example-app/access_as_user offline_access")
+      end
+
+      context "when the response returns a different scope" do
+        let(:refresh_response) do
+          super().merge("scope" => "api://example-app/access_as_user")
+        end
+
+        it "uses the returned scope" do
+          result = manager.refresh_token(server_metadata, client_info, token, server_url)
+
+          expect(result.scope).to eq("api://example-app/access_as_user")
+        end
+      end
+
+      context "when the token endpoint has a different origin" do
+        let(:server_metadata) do
+          RubyLLM::MCP::Auth::ServerMetadata.new(
+            issuer: "https://login.example.test/example-tenant/v2.0",
+            authorization_endpoint: "https://login.example.test/example-tenant/oauth2/v2.0/authorize",
+            token_endpoint: "https://tokens.example.test/example-tenant/oauth2/v2.0/token"
+          )
+        end
+
+        it "retains the resource indicator" do
+          manager.refresh_token(server_metadata, client_info, token, server_url)
+
+          expect(http_client).to have_received(:post) do |_url, options|
+            expect(options[:form][:resource]).to eq("https://mcp.example.com/api")
+            expect(options[:form]).not_to have_key(:scope)
+          end
+        end
+      end
+
+      context "when the token endpoint is not the v2 endpoint" do
+        let(:server_metadata) do
+          RubyLLM::MCP::Auth::ServerMetadata.new(
+            issuer: "https://login.example.test/example-tenant/v2.0",
+            authorization_endpoint: "https://login.example.test/example-tenant/oauth2/v2.0/authorize",
+            token_endpoint: "https://login.example.test/example-tenant/oauth2/token"
+          )
+        end
+
+        it "retains the resource indicator" do
+          manager.refresh_token(server_metadata, client_info, token, server_url)
+
+          expect(http_client).to have_received(:post) do |_url, options|
+            expect(options[:form][:resource]).to eq("https://mcp.example.com/api")
+            expect(options[:form]).not_to have_key(:scope)
+          end
+        end
+      end
+
+      context "when the stored scope is blank" do
+        let(:token) do
+          RubyLLM::MCP::Auth::Token.new(
+            access_token: "old_token",
+            refresh_token: "refresh_token_123",
+            scope: "  "
+          )
+        end
+
+        it "retains the resource indicator" do
+          manager.refresh_token(server_metadata, client_info, token, server_url)
+
+          expect(http_client).to have_received(:post) do |_url, options|
+            expect(options[:form][:resource]).to eq("https://mcp.example.com/api")
+            expect(options[:form]).not_to have_key(:scope)
+          end
+        end
+      end
+    end
+
     context "when response includes new refresh token" do
       let(:refresh_response) do
         {

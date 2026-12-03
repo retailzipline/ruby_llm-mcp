@@ -68,7 +68,7 @@ module RubyLLM
 
           logger.debug("Refreshing access token")
 
-          params = build_refresh_params(client_info, token, server_url)
+          params = build_refresh_params(server_metadata, client_info, token, server_url)
           response = post_token_refresh(server_metadata, params, client_info)
 
           # Return nil on error responses
@@ -80,7 +80,7 @@ module RubyLLM
             return nil
           end
 
-          parse_refresh_response(response, token)
+          parse_refresh_response(response, token, requested_scope: params[:scope])
         rescue Errors::TransportError => e
           logger.warn(e.message)
           nil
@@ -113,17 +113,41 @@ module RubyLLM
         end
 
         # Build parameters for token refresh
+        # @param server_metadata [ServerMetadata] server metadata
         # @param client_info [ClientInfo] client info
         # @param token [Token] current token
         # @param server_url [String] MCP server URL
         # @return [Hash] refresh parameters
-        def build_refresh_params(client_info, token, server_url)
-          {
+        def build_refresh_params(server_metadata, client_info, token, server_url)
+          params = {
             grant_type: "refresh_token",
             refresh_token: token.refresh_token,
-            client_id: client_info.client_id,
-            resource: server_url
+            client_id: client_info.client_id
           }
+
+          if entra_v2_scope_refresh?(server_metadata, token)
+            params[:scope] = token.scope
+          else
+            params[:resource] = server_url
+          end
+
+          params
+        end
+
+        def entra_v2_scope_refresh?(server_metadata, token)
+          return false if token.scope.to_s.strip.empty?
+
+          issuer = URI.parse(server_metadata.issuer)
+          token_endpoint = URI.parse(server_metadata.token_endpoint)
+
+          issuer.scheme == "https" &&
+            token_endpoint.scheme == "https" &&
+            issuer.host&.casecmp?(token_endpoint.host) &&
+            issuer.port == token_endpoint.port &&
+            issuer.path.end_with?("/v2.0") &&
+            token_endpoint.path.end_with?("/oauth2/v2.0/token")
+        rescue URI::InvalidURIError, TypeError
+          false
         end
 
         # Apply client authentication per RFC 6749 §2.3
@@ -256,8 +280,9 @@ module RubyLLM
         # Parse refresh response, preserving old refresh token if not provided
         # @param response [HTTPX::Response] HTTP response
         # @param old_token [Token] previous token
+        # @param requested_scope [String, nil] scope sent with the refresh request
         # @return [Token] new token
-        def parse_refresh_response(response, old_token)
+        def parse_refresh_response(response, old_token, requested_scope: nil)
           data = JSON.parse(response.body.to_s)
           raise_oauth_error!("Token refresh", extract_oauth_error(data), response.status)
 
@@ -273,7 +298,7 @@ module RubyLLM
             access_token: access_token,
             token_type: data["token_type"] || "Bearer",
             expires_in: data["expires_in"],
-            scope: data["scope"],
+            scope: data["scope"] || requested_scope,
             refresh_token: data["refresh_token"] || old_token.refresh_token
           )
         end
